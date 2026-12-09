@@ -45,6 +45,7 @@ class MiniPLEConfig:
 
     # Gemma-4-inspired per-layer token memory.
     ple_dim: int = 64
+    bigram_vocab_size: int = 220_000
 
     dropout: float = 0.0
     rope_base: float = 10_000.0
@@ -298,6 +299,14 @@ class MiniPLE(nn.Module):
         self.ple_context_proj = nn.Linear(
             cfg.d_model, cfg.n_layers * cfg.ple_dim, bias=False
         )
+        self.bigram_embedding = (
+            nn.Embedding(cfg.bigram_vocab_size, cfg.ple_dim)
+            if cfg.bigram_vocab_size > 0 else None
+        )
+        self.bigram_proj = (
+            nn.Linear(cfg.ple_dim, cfg.n_layers * cfg.ple_dim, bias=False)
+            if cfg.bigram_vocab_size > 0 else None
+        )
 
         self.blocks = nn.ModuleList(
             [
@@ -349,6 +358,13 @@ class MiniPLE(nn.Module):
                 return x.to(dtype=target_dtype)
         return x
 
+    def _causal_bigram_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        prev = F.pad(input_ids[:, :-1], (1, 0), value=-1)
+        hashed = (
+            (prev.clamp(min=0) * 1_000_003) ^ (input_ids * 917_633)
+        ) % self.cfg.bigram_vocab_size
+        return torch.where(prev < 0, torch.zeros_like(hashed), hashed)
+
     def _build_ple(self, input_ids: torch.Tensor, token_emb: torch.Tensor) -> torch.Tensor:
         b, t = input_ids.shape
         static = self.ple_embedding(input_ids).to(dtype=token_emb.dtype).view(
@@ -357,6 +373,13 @@ class MiniPLE(nn.Module):
         contextual = self.ple_context_proj(self.ple_context_norm(token_emb)).view(
             b, t, self.cfg.n_layers, self.cfg.ple_dim
         )
+        if self.bigram_embedding is not None and self.bigram_proj is not None:
+            bg_ids = self._causal_bigram_ids(input_ids)
+            bg_emb = self.bigram_embedding(bg_ids).to(dtype=token_emb.dtype)
+            bg_proj = self.bigram_proj(bg_emb).view(
+                b, t, self.cfg.n_layers, self.cfg.ple_dim
+            )
+            return (static + contextual + bg_proj) * (1.0 / math.sqrt(3.0))
         return (static + contextual) * (1.0 / math.sqrt(2.0))
 
     def _decoder(self, input_ids: torch.Tensor, kv_cache=None, cache_lengths=None) -> torch.Tensor:
